@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Service Usage — Dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0 auto;
+         max-width: 960px; padding: 24px; color: #1a1a1a; line-height: 1.45; }
+  h1 { margin-bottom: 4px; }
+  .sub { color: #555; margin-top: 0; }
+  .cards { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 12px 16px; flex: 1; min-width: 150px; }
+  .card b { font-size: 1.6em; display: block; }
+  .callout { border-left: 4px solid #b45309; background: #fff7ed; padding: 12px 16px; margin: 16px 0; }
+  .callout.ok { border-color: #15803d; background: #f0fdf4; }
+  label { margin-right: 16px; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+  th, td { border-bottom: 1px solid #ddd; padding: 8px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  .healthy { color: #15803d; font-weight: bold; }
+  .look { color: #b91c1c; font-weight: bold; }
+  .anomaly { color: #7c2d12; }
+  canvas { width: 100%; height: 220px; border: 1px solid #ddd; }
+  footer { color: #555; font-size: 0.9em; margin-top: 24px; }
+</style>
+</head>
+<body>
+<h1>Service usage — is anything unhealthy?</h1>
+<p class="sub">1–30 Oct 2026 · one row per service per day · numbers are computed from
+the cleaned data (see “Data notes” below).</p>
+
+<div class="cards" id="totals"></div>
+<div id="callout"></div>
+
+<h2>Per-service health</h2>
+<p>
+  <label>Service:
+    <select id="serviceFilter"><option value="">All services</option></select>
+  </label>
+  <label>From: <input type="date" id="fromDate" value="2026-10-01" min="2026-10-01" max="2026-10-30"></label>
+  <label>To: <input type="date" id="toDate" value="2026-10-30" min="2026-10-01" max="2026-10-30"></label>
+  <label>Search: <input type="search" id="searchBox" placeholder="e.g. search"></label>
+</p>
+<table id="svcTable">
+  <thead><tr><th>Service</th><th>Requests</th><th>Errors</th><th>Error rate</th>
+  <th>Avg p95 (ms)</th><th>Cost (USD)</th><th>Verdict</th></tr></thead>
+  <tbody></tbody>
+</table>
+<p id="verdictNote"><b>Verdict rules:</b> “Needs a look” if error rate ≥ 1%, or average p95 ≥ 500 ms,
+or the error rate in the last 7 days is ≥ 2× the first 7 days. Otherwise “Healthy”.</p>
+
+<h2>Daily trend — <span id="chartTitle">search</span></h2>
+<p class="sub">Blue bars: requests per day. Red line: errors per day. Pick a service above
+to redraw it. Use the date range to zoom in.</p>
+<canvas id="chart" width="920" height="220"></canvas>
+
+<h2>Data notes — rough edges found and handled</h2>
+<ul id="anomalies"></ul>
+
+<footer>Built as a small Python (standard library only) API + plain HTML/JS page.
+Source: service-usage.json in this repo. No employer code, no secrets.</footer>
+
+<script>
+let summary = null;
+
+async function load() {
+  const res = await fetch('/api/summary');
+  summary = await res.json();
+  renderTotals();
+  renderCallout();
+  renderFilters();
+  renderTable();
+  renderAnomalies();
+  drawChart('search');
+}
+
+function renderTotals() {
+  const s = summary;
+  document.getElementById('totals').innerHTML = `
+    <div class="card"><b>${s.total_requests.toLocaleString()}</b>total requests</div>
+    <div class="card"><b>${s.total_errors.toLocaleString()}</b>total errors</div>
+    <div class="card"><b>${(100 * s.total_errors / s.total_requests).toFixed(2)}%</b>overall error rate</div>
+    <div class="card"><b>$${s.total_cost_usd.toLocaleString()}</b>total cost (valid rows only)</div>`;
+}
+
+function renderCallout() {
+  // The page points out a problem on its own: any service flagged worsening.
+  const worse = summary.services.filter(s => s.worsening);
+  const el = document.getElementById('callout');
+  if (!worse.length) {
+    el.innerHTML = '<div class="callout ok"><b>No service is getting worse.</b> ' +
+      'No service’s error rate in the last 7 days is 2× its first 7 days.</div>';
+    return;
+  }
+  el.innerHTML = '<div class="callout"><b>Getting worse — look here first:</b><ul>' +
+    worse.map(s => `<li><b>${s.service}</b>: error rate ${s.error_rate_first7_pct}% ` +
+      `(first 7 days) → <b>${s.error_rate_last7_pct}%</b> (last 7 days). ` +
+      `Overall error rate ${s.error_rate_pct}%, avg p95 ${s.avg_p95_ms} ms.</li>`).join('') +
+    '</ul></div>';
+}
+
+function renderFilters() {
+  const sel = document.getElementById('serviceFilter');
+  summary.services.forEach(s => {
+    const o = document.createElement('option');
+    o.value = s.service; o.textContent = s.service;
+    sel.appendChild(o);
+  });
+  sel.value = 'search';
+  sel.addEventListener('change', () => { renderTable(); drawChart(sel.value || 'search'); });
+  document.getElementById('searchBox').addEventListener('input', renderTable);
+  document.getElementById('fromDate').addEventListener('change', () => { renderTable(); drawChart(sel.value || 'search'); });
+  document.getElementById('toDate').addEventListener('change', () => { renderTable(); drawChart(sel.value || 'search'); });
+}
+
+function filteredServices() {
+  const q = document.getElementById('searchBox').value.trim().toLowerCase();
+  const svc = document.getElementById('serviceFilter').value;
+  return summary.services.filter(s =>
+    (!svc || s.service === svc) && (!q || s.service.includes(q)));
+}
+
+function renderTable() {
+  const rows = filteredServices();
+  const tb = document.querySelector('#svcTable tbody');
+  tb.innerHTML = rows.map(s => `<tr>
+    <td>${s.service}</td><td>${s.requests.toLocaleString()}</td>
+    <td>${s.errors.toLocaleString()}</td><td>${s.error_rate_pct}%</td>
+    <td>${s.avg_p95_ms === null ? 'missing' : s.avg_p95_ms}</td>
+    <td>$${s.total_cost_usd.toLocaleString()}</td>
+    <td class="${s.verdict === 'Healthy' ? 'healthy' : 'look'}" title="${s.verdict_reasons.join('; ') || 'Within thresholds'}">${s.verdict}</td>
+  </tr>`).join('') || '<tr><td colspan="7">No service matches the filter.</td></tr>';
+}
+
+function renderAnomalies() {
+  document.getElementById('anomalies').innerHTML =
+    summary.anomalies.map(a => `<li class="anomaly"><b>${a.date} · ${a.service} · ${a.type}:</b> ${a.detail}</li>`).join('') +
+    `<li>1 duplicate row was removed (${summary.rows_raw} raw rows → ${summary.rows_after_cleaning} cleaned rows).
+    Rows are sorted by date, so the out-of-order ledger row for 2026-10-25 (filed among the 2026-10-26 rows) lands in the right place.</li>`;
+}
+
+async function drawChart(service) {
+  const from = document.getElementById('fromDate').value;
+  const to = document.getElementById('toDate').value;
+  document.getElementById('chartTitle').textContent = service;
+  const res = await fetch(`/api/series?service=${encodeURIComponent(service)}&from=${from}&to=${to}`);
+  if (!res.ok) return;
+  const data = await res.json();
+  const rows = data.rows;
+  const cv = document.getElementById('chart'), ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const maxReq = Math.max(...rows.map(r => r.requests));
+  const maxErr = Math.max(...rows.map(r => r.errors));
+  const bw = cv.width / rows.length;
+  rows.forEach((r, i) => {
+    const h = (r.requests / maxReq) * 180;
+    ctx.fillStyle = '#2563eb';
+    ctx.fillRect(i * bw + 2, 200 - h, bw - 4, h);
+    const eh = maxErr ? (r.errors / maxErr) * 180 : 0;
+    ctx.fillStyle = '#dc2626';
+    ctx.fillRect(i * bw + bw / 2 - 1, 200 - eh, 2, eh);
+  });
+  ctx.fillStyle = '#555'; ctx.font = '12px sans-serif';
+  ctx.fillText(`${service}: ${rows[0].date} → ${rows[rows.length - 1].date} · ` +
+    `${data.summary.requests.toLocaleString()} requests, ${data.summary.error_rate_pct}% errors`, 8, 14);
+}
+
+load();
+</script>
+</body>
+</html>
